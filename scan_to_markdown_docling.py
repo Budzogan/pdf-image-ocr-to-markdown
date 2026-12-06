@@ -1,19 +1,17 @@
+import argparse
 import logging
 import os
 import re
-import threading
+import shutil
 import sys
+import threading
 import time
-from contextlib import contextmanager
-from datetime import datetime
+from collections import Counter
+from contextlib import closing, contextmanager
 from pathlib import Path
-
-import fitz
-import pdfplumber
-import psutil
-import pypdfium2
-from docx import Document
-from docx.oxml.ns import qn
+from tempfile import TemporaryDirectory
+from urllib.parse import quote
+from uuid import uuid4
 
 SUPPORTED_EXTENSIONS = {
     ".bmp",
@@ -38,42 +36,10 @@ LOW_RAM_WARNING_GB = 8
 SAFE_MAX_PDF_MB = 150
 SAFE_MAX_PDF_PAGES = 150
 SAFE_MAX_IMAGE_MB = 25
-PDF_TEXT_SAMPLE_PAGES = 5
-PDF_TEXT_MIN_CHARS = 25
-PDF_TEXT_MIN_WORDS = 4
-PDF_TEXT_MIN_TOTAL_CHARS = 50
+SCAN_IMAGE_MIN_PAGE_FRACTION = 0.5
+SCAN_IMAGE_MIN_TEXT_CHARS = 100
 LOW_CPU_WARNING_THREADS = 4
 _DOCLING_CONVERTER_CACHE = {}
-DOCLING_LAYOUT_DIR = MODEL_DIR / "docling-project--docling-layout-heron"
-DOCLING_TABLE_DIR = MODEL_DIR / "docling-project--docling-models"
-DOCLING_TABLEFORMER_DIR = MODEL_DIR / "docling-project--TableFormerV2"
-DOCLING_RAPIDOCR_DIR = MODEL_DIR / "RapidOcr"
-
-
-def _has_cached_files(path):
-    return path.exists() and any(candidate.is_file() for candidate in path.rglob("*"))
-
-
-def _print_docling_component_status():
-    components = (
-        ("Layout", DOCLING_LAYOUT_DIR),
-        ("Table", DOCLING_TABLE_DIR),
-        ("TableFormer", DOCLING_TABLEFORMER_DIR),
-        ("RapidOCR", DOCLING_RAPIDOCR_DIR),
-    )
-    parts = []
-    missing = []
-
-    for label, path in components:
-        if _has_cached_files(path):
-            parts.append(f"{label}=ready")
-        else:
-            parts.append(f"{label}=missing")
-            missing.append(label)
-
-    print("  Components: " + ", ".join(parts))
-    if missing:
-        print("  Note      : Missing components will be downloaded during setup.")
 
 
 class _DoclingProgressMonitor:
@@ -191,15 +157,18 @@ class _DoclingProgressMonitor:
 
 @contextmanager
 def _docling_progress(total_pages=None):
+    if not sys.stdout.isatty():
+        yield
+        return
+
     monitor = _DoclingProgressMonitor(total_pages=total_pages)
     monitor.start()
+    success = False
     try:
         yield
-    except Exception:
-        monitor.stop(success=False)
-        raise
-    else:
-        monitor.stop(success=True)
+        success = True
+    finally:
+        monitor.stop(success=success)
 
 
 def convert_document_to_markdown(
@@ -208,115 +177,96 @@ def convert_document_to_markdown(
     unsafe=False,
     force_full_ocr=False,
     pdf_mode="auto",
+    overwrite=False,
 ):
-    source = Path(input_path).expanduser().resolve()
+    source = Path(input_path).expanduser().absolute()
     if not source.exists():
-        raise FileNotFoundError(f"File not found: {source}")
+        raise FileNotFoundError(f"Input does not exist: {source}")
+    if not source.is_file():
+        raise ValueError(f"Input is not a file: {source}")
 
     suffix = source.suffix.lower()
     if suffix not in SUPPORTED_EXTENSIONS:
-        raise ValueError(f"Unsupported file type: {suffix}")
+        raise ValueError(f"Unsupported file type: {suffix or '(no extension)'}")
 
     target_dir = Path(output_dir).expanduser().resolve() if output_dir else source.parent
+    md_path = target_dir / f"{source.stem}.md"
+    if md_path.is_symlink() or (md_path.exists() and not md_path.is_file()):
+        raise FileExistsError(f"Output is not a regular file: {md_path}")
+    if md_path.exists() and not overwrite:
+        raise FileExistsError(f"Output already exists: {md_path}. Use --overwrite to replace it.")
     target_dir.mkdir(parents=True, exist_ok=True)
 
-    file_size_mb = source.stat().st_size / (1024 * 1024)
-    print(f"\n{'=' * 60}")
-    print(f"  File    : {source.name}")
-    print(f"  Size    : {file_size_mb:.2f} MB")
-    print(f"  Started : {datetime.now().strftime('%H:%M:%S')}")
-    print("  Stop    : Press Ctrl+C to cancel")
-    print(f"{'=' * 60}")
+    print(f"\nConverting {source.name} ({source.stat().st_size / (1024 * 1024):.2f} MB)")
+    started = time.monotonic()
+    with TemporaryDirectory(prefix=".convert-", dir=target_dir) as temporary_dir:
+        staging_dir = Path(temporary_dir)
+        staged_md = staging_dir / md_path.name
+        # A new asset path keeps previously exported Markdown and concurrent runs intact.
+        assets_name = f"{source.stem}-{uuid4().hex[:12]}_images"
+        staged_assets = staging_dir / assets_name
+        published_assets = target_dir / assets_name
 
-    t_start = time.time()
-    already_written = False
+        if suffix == ".docx":
+            print("  Extracting DOCX with python-docx...")
+            staged_md.write_text(_convert_with_python_docx(source, staged_assets), encoding="utf-8")
+        elif suffix == ".pdf":
+            _convert_pdf(source, staged_md, staged_assets, unsafe, force_full_ocr, pdf_mode)
+        else:
+            _run_ocr(source, staged_md, staged_assets, unsafe, force_full_ocr)
 
-    if suffix == ".docx":
-        print("  Processing DOCX with python-docx...")
-        markdown_content = _convert_with_python_docx(source, target_dir)
-    elif suffix == ".pdf":
-        markdown_content, already_written = _convert_pdf_with_best_path(
-            source,
-            target_dir,
-            unsafe=unsafe,
-            force_full_ocr=force_full_ocr,
-            pdf_mode=pdf_mode,
-        )
-    else:
-        runtime = _get_runtime_guardrails(unsafe=unsafe)
-        _preflight_source(source, unsafe=unsafe)
-        _print_runtime_status(runtime)
-        markdown_content = _convert_with_docling(
-            source,
-            target_dir,
-            threads=runtime["threads"],
-            unsafe=unsafe,
-            force_full_ocr=force_full_ocr,
-        )
-        already_written = markdown_content is not None
+        if staged_assets.is_dir() and any(staged_assets.iterdir()):
+            staged_assets.rename(published_assets)
+        try:
+            if overwrite:
+                staged_md.replace(md_path)
+            else:
+                # The filesystem rejects an existing path, including a concurrent conversion.
+                os.link(staged_md, md_path)
+        except OSError:
+            if published_assets.is_dir():
+                shutil.rmtree(published_assets)
+            raise
 
-    elapsed = time.time() - t_start
-
-    if markdown_content is None:
-        print(f"  ERROR: Failed to convert {source.name}.")
-        return None
-
-    md_path = target_dir / f"{source.stem}.md"
-    if not already_written:
-        md_path.write_text(markdown_content, encoding="utf-8")
-
-    out_size_kb = md_path.stat().st_size / 1024
-    mins, secs = divmod(int(elapsed), 60)
-    time_str = f"{mins}m {secs}s" if mins else f"{secs:.1f}s"
-
-    print(f"\n{'=' * 60}")
-    print("  DONE!")
-    print(f"  Output  : {md_path.name}")
-    print(f"  Size    : {out_size_kb:.1f} KB")
-    print(f"  Time    : {time_str}")
-    print(f"  Finished: {datetime.now().strftime('%H:%M:%S')}")
-    print(f"{'=' * 60}\n")
+    print(f"  Saved {md_path} ({time.monotonic() - started:.1f}s)")
     return str(md_path)
 
 
-def _convert_pdf_with_best_path(source, target_dir, unsafe=False, force_full_ocr=False, pdf_mode="auto"):
+def _convert_pdf(source, md_path, images_dir, unsafe, force_full_ocr, pdf_mode):
     if pdf_mode not in {"auto", "text", "ocr"}:
         raise ValueError(f"Unsupported PDF mode: {pdf_mode}")
+    if pdf_mode == "text" and force_full_ocr:
+        raise ValueError("Text mode cannot be combined with --force-full-ocr.")
 
-    detected_text_pdf = False
-    if pdf_mode == "auto":
-        detected_text_pdf = _pdf_has_embedded_text(source)
-        route_label = "embedded text detected" if detected_text_pdf else "scan-like PDF detected"
-        print(f"  PDF mode : auto ({route_label})")
-    elif pdf_mode == "text":
-        print("  PDF mode : forced text extraction")
-    else:
-        print("  PDF mode : forced OCR")
-
-    if pdf_mode == "text" or (pdf_mode == "auto" and detected_text_pdf):
-        print("  Processing PDF with standard text extraction...")
-        markdown_content = _convert_pdf_with_text_extractors(source)
-        if markdown_content:
-            return markdown_content, False
-        print("  Standard text extraction produced no usable output.")
+    if pdf_mode == "text" or (pdf_mode == "auto" and not force_full_ocr):
+        markdown = _convert_pdf_with_text_extractors(source, detect_scans=pdf_mode == "auto")
+        if markdown:
+            md_path.write_text(markdown, encoding="utf-8")
+            return
         if pdf_mode == "text":
-            return None, False
-        print("  Falling back to Docling OCR...")
+            raise ValueError("No embedded text could be extracted. Use --pdf-ocr for scans.")
 
+    _run_ocr(source, md_path, images_dir, unsafe, force_full_ocr)
+
+
+def _run_ocr(source, md_path, images_dir, unsafe, force_full_ocr):
+    from importlib.util import find_spec
+
+    if find_spec("docling") is None:
+        raise RuntimeError("OCR needs Docling. Install it with python -m pip install -r requirements.txt.")
+
+    total_pages = _preflight_source(source, unsafe=unsafe)
     runtime = _get_runtime_guardrails(unsafe=unsafe)
-    _preflight_source(source, unsafe=unsafe)
+    print("  Processing with Docling OCR...")
     _print_runtime_status(runtime)
-    markdown_content = _convert_with_docling(
-        source,
-        target_dir,
-        threads=runtime["threads"],
-        unsafe=unsafe,
-        force_full_ocr=force_full_ocr,
+    _convert_with_docling(
+        source, md_path, images_dir, runtime["threads"], unsafe, force_full_ocr, total_pages
     )
-    return markdown_content, markdown_content is not None
 
 
 def _get_runtime_guardrails(unsafe=False):
+    import psutil
+
     vm = psutil.virtual_memory()
     total_ram_gb = vm.total / (1024**3)
     available_ram_gb = vm.available / (1024**3)
@@ -339,8 +289,8 @@ def _get_runtime_guardrails(unsafe=False):
 
     if available_ram_gb < MIN_AVAILABLE_RAM_GB and not unsafe:
         raise RuntimeError(
-            f"Only {available_ram_gb:.1f} GB RAM is free right now. "
-            f"This tool requires at least {MIN_AVAILABLE_RAM_GB} GB free in safe mode."
+            f"Only {available_ram_gb:.1f} GB RAM is free. OCR safe mode needs at least "
+            f"{MIN_AVAILABLE_RAM_GB} GB free. Close other apps or use --unsafe."
         )
 
     if available_ram_gb < LOW_RAM_WARNING_GB:
@@ -371,7 +321,6 @@ def _preflight_source(source, unsafe=False):
     if suffix != ".pdf":
         return
 
-    page_count = _get_pdf_page_count(source)
     if size_mb > SAFE_MAX_PDF_MB and not unsafe:
         raise RuntimeError(
             f"{source.name} is {size_mb:.1f} MB. "
@@ -379,6 +328,7 @@ def _preflight_source(source, unsafe=False):
             "Use --unsafe to override."
         )
 
+    page_count = _get_pdf_page_count(source)
     if page_count > SAFE_MAX_PDF_PAGES and not unsafe:
         raise RuntimeError(
             f"{source.name} has {page_count} pages. "
@@ -386,77 +336,80 @@ def _preflight_source(source, unsafe=False):
             "Use --unsafe to override."
         )
 
+    return page_count
+
 
 def _get_pdf_page_count(source):
-    with pypdfium2.PdfDocument(str(source)) as pdf:
+    import pypdfium2
+
+    with pypdfium2.PdfDocument(source) as pdf:
         return len(pdf)
 
 
-def _pdf_has_embedded_text(source):
-    try:
-        with fitz.open(str(source)) as pdf:
-            sample_pages = min(len(pdf), PDF_TEXT_SAMPLE_PAGES)
-            max_chars_on_page = 0
-            total_chars = 0
-            total_words = 0
+def _page_looks_scanned(page, text):
+    from pypdfium2.raw import FPDF_PAGEOBJ_IMAGE, FPDF_PAGEOBJ_PATH, FPDF_PAGEOBJ_SHADING
 
-            for page_index in range(sample_pages):
-                text = pdf.load_page(page_index).get_text("text")
-                cleaned = re.sub(r"\s+", " ", text).strip()
-                if not cleaned:
-                    continue
+    if not text:
+        # A genuinely blank page can be skipped. Image and vector pages need OCR.
+        content_types = (FPDF_PAGEOBJ_IMAGE, FPDF_PAGEOBJ_PATH, FPDF_PAGEOBJ_SHADING)
+        return next(page.get_objects(filter=content_types), None) is not None
 
-                char_count = len(cleaned)
-                word_count = len(cleaned.split())
-                max_chars_on_page = max(max_chars_on_page, char_count)
-                total_chars += char_count
-                total_words += word_count
-
-            return (
-                (max_chars_on_page >= PDF_TEXT_MIN_CHARS and total_words >= PDF_TEXT_MIN_WORDS)
-                or total_chars >= PDF_TEXT_MIN_TOTAL_CHARS
-            )
-    except Exception as exc:
-        print(f"  PDF text detection failed: {exc}")
+    if len(" ".join(text.split())) >= SCAN_IMAGE_MIN_TEXT_CHARS:
         return False
 
+    x0, y0, x1, y1 = page.get_bbox()
+    page_area = (x1 - x0) * (y1 - y0)
+    for image in page.get_objects(filter=(FPDF_PAGEOBJ_IMAGE,)):
+        left, bottom, right, top = image.get_bounds()
+        width = max(0, min(right, x1) - max(left, x0))
+        height = max(0, min(top, y1) - max(bottom, y0))
+        if page_area > 0 and width * height >= SCAN_IMAGE_MIN_PAGE_FRACTION * page_area:
+            return True
 
-def _convert_pdf_with_text_extractors(source):
-    extractors = (
-        ("PyMuPDF", _convert_pdf_with_pymupdf),
-        ("pdfplumber", _convert_pdf_with_pdfplumber),
-    )
+    return False
 
-    for name, extractor in extractors:
-        try:
-            markdown_content = extractor(source)
-        except Exception as exc:
-            print(f"  {name} failed: {exc}")
-            continue
 
-        if _has_usable_text(markdown_content):
-            print(f"  Extractor: {name}")
-            return markdown_content
+def _convert_pdf_with_text_extractors(source, detect_scans=False):
+    try:
+        markdown = _convert_pdf_with_pdfium(source, detect_scans)
+    except Exception as exc:
+        print(f"  PDFium could not read {source.name}: {exc}", file=sys.stderr)
+    else:
+        if markdown:
+            print("  Extractor: PDFium")
+            return markdown
+        if detect_scans:
+            return None
+
+    if not detect_scans:
+        markdown = _convert_pdf_with_pdfplumber(source)
+        if markdown:
+            print("  Extractor: pdfplumber")
+        return markdown
 
     return None
 
 
-def _convert_pdf_with_pymupdf(source):
-    md_lines = []
-    with fitz.open(str(source)) as pdf:
-        for page_index, page in enumerate(pdf, start=1):
-            text = page.get_text("text")
-            page_markdown = _normalize_pdf_text_to_markdown(text)
-            if page_markdown:
-                if md_lines:
-                    md_lines.append("")
-                md_lines.append(f"<!-- Page {page_index} -->")
-                md_lines.append("")
-                md_lines.append(page_markdown)
-    return "\n".join(md_lines).strip()
+def _convert_pdf_with_pdfium(source, detect_scans=False):
+    import pypdfium2
+
+    pages = []
+    with pypdfium2.PdfDocument(source) as pdf:
+        for index, page in enumerate(pdf, start=1):
+            with closing(page), closing(page.get_textpage()) as text_page:
+                text = _normalize_pdf_text_to_markdown(text_page.get_text_bounded())
+                if detect_scans and _page_looks_scanned(page, text):
+                    print(f"  Page {index} appears to need OCR.")
+                    return None
+            if text:
+                pages.append(f"<!-- Page {index} -->\n\n{text}")
+
+    return "\n\n".join(pages)
 
 
 def _convert_pdf_with_pdfplumber(source):
+    import pdfplumber
+
     md_lines = []
     with pdfplumber.open(str(source)) as pdf:
         for page_index, page in enumerate(pdf.pages, start=1):
@@ -490,13 +443,6 @@ def _normalize_pdf_text_to_markdown(text):
     return "\n".join(normalized_lines).strip()
 
 
-def _has_usable_text(text):
-    if not text:
-        return False
-    cleaned = re.sub(r"\s+", " ", text).strip()
-    return len(cleaned) >= PDF_TEXT_MIN_CHARS
-
-
 def _build_docling_converter(threads, force_full_ocr=False):
     cache_key = (threads, force_full_ocr)
     cached = _DOCLING_CONVERTER_CACHE.get(cache_key)
@@ -508,11 +454,10 @@ def _build_docling_converter(threads, force_full_ocr=False):
     from docling.datamodel.pipeline_options import PdfPipelineOptions, RapidOcrOptions
     from docling.document_converter import DocumentConverter, ImageFormatOption, PdfFormatOption
 
-    MODEL_DIR.mkdir(parents=True, exist_ok=True)
-    _print_docling_component_status()
-
     pipeline_options = PdfPipelineOptions()
-    pipeline_options.artifacts_path = MODEL_DIR
+    if not os.environ.get("DOCLING_ARTIFACTS_PATH") and (MODEL_DIR / ".prepared").is_file():
+        pipeline_options.artifacts_path = MODEL_DIR
+    pipeline_options.enable_remote_services = False
     pipeline_options.do_ocr = True
     pipeline_options.do_code_enrichment = False
     pipeline_options.do_formula_enrichment = False
@@ -521,8 +466,7 @@ def _build_docling_converter(threads, force_full_ocr=False):
     pipeline_options.do_chart_extraction = False
     pipeline_options.generate_page_images = False
     pipeline_options.generate_picture_images = False
-    pipeline_options.generate_table_images = False
-    pipeline_options.ocr_options = RapidOcrOptions(force_full_page_ocr=force_full_ocr)
+    pipeline_options.ocr_options = RapidOcrOptions(backend="onnxruntime", force_full_page_ocr=force_full_ocr)
     pipeline_options.accelerator_options = AcceleratorOptions(
         num_threads=threads,
         device=AcceleratorDevice.CPU,
@@ -539,163 +483,114 @@ def _build_docling_converter(threads, force_full_ocr=False):
     return converter
 
 
-def _convert_with_docling(source, target_dir, threads, unsafe=False, force_full_ocr=False):
-    try:
-        from docling.datamodel.base_models import ConversionStatus
-        from docling_core.types.doc import ImageRefMode
+def _convert_with_docling(source, md_path, images_dir, threads, unsafe, force_full_ocr, total_pages):
+    from docling.datamodel.base_models import ConversionStatus
+    from docling_core.types.doc import ImageRefMode
 
-        converter = _build_docling_converter(threads=threads, force_full_ocr=force_full_ocr)
-        if source.suffix.lower() == ".pdf" and not unsafe:
-            max_file_size = int(SAFE_MAX_PDF_MB * 1024 * 1024)
-            max_pages = SAFE_MAX_PDF_PAGES
-        else:
-            max_file_size = sys.maxsize
-            max_pages = sys.maxsize
-        total_pages = _get_pdf_page_count(source) if source.suffix.lower() == ".pdf" else None
+    converter = _build_docling_converter(threads=threads, force_full_ocr=force_full_ocr)
+    limited_pdf = source.suffix.lower() == ".pdf" and not unsafe
 
-        with _docling_progress(total_pages=total_pages):
-            result = converter.convert(
-                str(source),
-                raises_on_error=False,
-                max_num_pages=max_pages,
-                max_file_size=max_file_size,
-            )
-
-        if result.status not in {ConversionStatus.SUCCESS, ConversionStatus.PARTIAL_SUCCESS}:
-            if result.errors:
-                for error in result.errors[:3]:
-                    print(f"  Docling error: {error}")
-            return None
-
-        images_dir = target_dir / f"{source.stem}_images"
-        images_dir.mkdir(parents=True, exist_ok=True)
-
-        md_path = target_dir / f"{source.stem}.md"
-        result.document.save_as_markdown(
-            md_path,
-            artifacts_dir=images_dir,
-            image_mode=ImageRefMode.REFERENCED,
+    with _docling_progress(total_pages=total_pages):
+        result = converter.convert(
+            str(source),
+            raises_on_error=False,
+            max_num_pages=SAFE_MAX_PDF_PAGES if limited_pdf else sys.maxsize,
+            max_file_size=SAFE_MAX_PDF_MB * 1024 * 1024 if limited_pdf else sys.maxsize,
         )
+        if result.status != ConversionStatus.SUCCESS:
+            details = "; ".join(str(error) for error in result.errors[:3])
+            message = f"Docling reported {result.status.value} for {source.name}."
+            raise RuntimeError(f"{message} {details}".rstrip())
 
-        if not any(images_dir.iterdir()):
-            try:
-                images_dir.rmdir()
-            except OSError:
-                pass
-
-        return md_path.read_text(encoding="utf-8")
-    except Exception as exc:
-        print(f"Docling conversion failed: {exc}")
-        return None
-
-
-def _convert_with_python_docx(source, target_dir):
-    """Convert DOCX using python-docx to keep DOCX handling lightweight."""
-    try:
-        from docx.table import Table
-        from docx.text.paragraph import Paragraph
-
-        doc = Document(str(source))
-        md_lines = []
-
-        heading_map = {
-            "Title": "# ",
-            "Subtitle": "## ",
-            "Heading 1": "# ",
-            "Heading 2": "## ",
-            "Heading 3": "### ",
-            "Heading 4": "#### ",
-            "Heading 5": "##### ",
-        }
-
-        images_dir = target_dir / f"{source.stem}_images"
-        image_map = {}
-        try:
-            for rel in doc.part.rels.values():
-                if "image" not in rel.reltype:
-                    continue
-                img_data = rel.target_part.blob
-                ext = rel.target_part.content_type.split("/")[-1]
-                img_filename = f"img_{len(image_map) + 1}.{ext}"
-                images_dir.mkdir(parents=True, exist_ok=True)
-                (images_dir / img_filename).write_bytes(img_data)
-                image_map[rel.rId] = img_filename
-        except Exception:
-            pass
-
-        for element in doc.element.body:
-            tag = element.tag.split("}")[-1]
-
-            if tag == "p":
-                para = Paragraph(element, doc)
-                content = _extract_docx_paragraph_content(para, source.stem, image_map).strip()
-
-                if not content:
-                    md_lines.append("")
-                    continue
-
-                style_name = para.style.name if para.style else ""
-                prefix = heading_map.get(style_name, "")
-                if prefix:
-                    md_lines.append(f"\n{prefix}{content}\n")
-                    continue
-
-                num_pr = element.find(".//" + qn("w:numPr"))
-                if num_pr is not None:
-                    ilvl = num_pr.find(qn("w:ilvl"))
-                    level = int(ilvl.get(qn("w:val"), 0)) if ilvl is not None else 0
-                    md_lines.append("  " * level + f"- {content}")
-                else:
-                    md_lines.append(content)
-
-            elif tag == "tbl":
-                table = Table(element, doc)
-                rows = table.rows
-                if not rows:
-                    continue
-
-                header = [_escape_markdown_cell(cell.text) for cell in rows[0].cells]
-                md_lines.append("")
-                md_lines.append("| " + " | ".join(header) + " |")
-                md_lines.append("| " + " | ".join(["---"] * len(header)) + " |")
-
-                for row in rows[1:]:
-                    cells = [_escape_markdown_cell(cell.text) for cell in row.cells]
-                    md_lines.append("| " + " | ".join(cells) + " |")
-
-                md_lines.append("")
-
-        if image_map:
-            print(f"  Extracted {len(image_map)} image(s) to {images_dir}")
-        elif images_dir.exists():
-            try:
-                images_dir.rmdir()
-            except OSError:
-                pass
-
-        return "\n".join(md_lines)
-    except Exception as exc:
-        print(f"python-docx conversion failed: {exc}")
-        return None
+    result.document.save_as_markdown(
+        md_path,
+        artifacts_dir=Path(images_dir.name),
+        image_mode=ImageRefMode.REFERENCED,
+    )
 
 
-def _extract_docx_paragraph_content(para, source_stem, image_map):
-    parts = []
+def _convert_with_python_docx(source, images_dir):
+    from docx import Document
+    from docx.opc.constants import RELATIONSHIP_TYPE
+    from docx.oxml.ns import qn
+    from docx.table import Table
+    from docx.text.paragraph import Paragraph
 
-    for run in para.runs:
-        if run.text:
-            parts.append(run.text)
+    doc = Document(str(source))
+    md_lines = []
+    heading_map = {"Title": "# ", "Subtitle": "## "}
+    heading_map.update({f"Heading {level}": "#" * level + " " for level in range(1, 7)})
 
-        for blip in run._element.findall(".//{http://schemas.openxmlformats.org/drawingml/2006/main}blip"):
-            rel_id = blip.get(qn("r:embed"))
-            img_filename = image_map.get(rel_id)
-            if not img_filename:
+    image_map = {}
+    for rel in doc.part.rels.values():
+        if rel.reltype != RELATIONSHIP_TYPE.IMAGE or rel.is_external:
+            continue
+        extension = Path(str(rel.target_part.partname)).suffix
+        img_filename = f"img_{len(image_map) + 1}{extension}"
+        images_dir.mkdir(parents=True, exist_ok=True)
+        (images_dir / img_filename).write_bytes(rel.target_part.blob)
+        image_map[rel.rId] = img_filename
+
+    in_list = False
+    for element in doc.element.body:
+        if element.tag == qn("w:p"):
+            para = Paragraph(element, doc)
+            content = _extract_docx_paragraph_content(para, images_dir.name, image_map).strip()
+            if not content:
                 continue
-            rel_path = f"{source_stem}_images/{img_filename}"
-            if parts and not parts[-1].endswith((" ", "\n")):
-                parts.append(" ")
-            parts.append(f"![{img_filename}]({rel_path})")
-            parts.append(" ")
+
+            style = para.style
+            style_name = style.name if style else ""
+            style_id = style.style_id if style else ""
+            heading = heading_map.get(style_name, "")
+            num_pr = element.find(f"./{qn('w:pPr')}/{qn('w:numPr')}")
+            is_list = not heading and (num_pr is not None or style_id.startswith(("ListBullet", "ListNumber")))
+            if md_lines and not (in_list and is_list):
+                md_lines.append("")
+
+            if is_list:
+                ilvl = num_pr.find(qn("w:ilvl")) if num_pr is not None else None
+                level = int(ilvl.get(qn("w:val"), 0)) if ilvl is not None else 0
+                marker = "1." if style_id.startswith("ListNumber") else "-"
+                md_lines.append(f"{'    ' * level}{marker} {content}")
+            else:
+                md_lines.append(f"{heading}{content}")
+            in_list = is_list
+
+        elif element.tag == qn("w:tbl"):
+            rows = Table(element, doc).rows
+            if not rows:
+                continue
+            if md_lines:
+                md_lines.append("")
+            header = [_escape_markdown_cell(cell.text) for cell in rows[0].cells]
+            md_lines.append("| " + " | ".join(header) + " |")
+            md_lines.append("| " + " | ".join(["---"] * len(header)) + " |")
+            for row in rows[1:]:
+                cells = [_escape_markdown_cell(cell.text) for cell in row.cells]
+                md_lines.append("| " + " | ".join(cells) + " |")
+            in_list = False
+
+    return "\n".join(md_lines) + "\n" if md_lines else ""
+
+
+def _extract_docx_paragraph_content(para, images_name, image_map):
+    from docx.oxml.ns import qn
+    from docx.text.run import Run
+
+    parts = []
+    for item in para.iter_inner_content():
+        if not isinstance(item, Run):
+            parts.append(item.text)
+            continue
+        if item.text:
+            parts.append(item.text)
+
+        for blip in item._element.findall(".//" + qn("a:blip")):
+            img_filename = image_map.get(blip.get(qn("r:embed")))
+            if img_filename:
+                rel_path = quote(f"{images_name}/{img_filename}")
+                parts.append(f" ![{img_filename}]({rel_path}) ")
 
     return "".join(parts)
 
@@ -716,40 +611,13 @@ def _print_system_report():
     print(f"CPU threads   : {runtime['cpu_count']}")
     print(f"Total RAM     : {runtime['total_ram_gb']:.1f} GB")
     print(f"Available RAM : {runtime['available_ram_gb']:.1f} GB")
-    print(f"Safe threads  : {runtime['threads']}")
-    print(f"Model cache   : {MODEL_DIR}")
-    print("PDF mode      : auto (embedded text => standard extractor, scan => Docling OCR)")
-    print("Safe mode     : CPU-only Docling OCR")
+    print(f"OCR threads   : {runtime['threads']}")
+    model_path = os.environ.get("DOCLING_ARTIFACTS_PATH")
+    if not model_path:
+        model_path = MODEL_DIR if (MODEL_DIR / ".prepared").is_file() else "Docling default cache"
+    print(f"Model cache   : {model_path}")
     if runtime["cpu_warning"]:
         print(f"CPU note      : {runtime['cpu_warning']}")
-    print("Stop          : Press Ctrl+C to cancel the current run")
-
-
-def _print_help():
-    print("Usage:")
-    print(f"  python {DISPLAY_SCRIPT_NAME}")
-    print(f"  python {DISPLAY_SCRIPT_NAME} <input_path>")
-    print(f"  python {DISPLAY_SCRIPT_NAME} <input_path> <output_dir>")
-    print(f"  python {DISPLAY_SCRIPT_NAME} [options] <input_path> [output_dir]")
-    print("")
-    print("Options:")
-    print("  -h, --help          Show this help message")
-    print("  --system-report     Show RAM, safe thread count, and model cache path")
-    print("  --unsafe            Bypass safe-mode RAM and file-size guardrails")
-    print("  --force-full-ocr    Force full-page OCR for image-like documents")
-    print("  --pdf-text          Force the standard text-PDF path")
-    print("  --pdf-ocr           Force the OCR path")
-    print("  --pdf-mode MODE     Set PDF mode: auto, text, or ocr")
-    print("")
-    print("Tip:")
-    print("  Press Ctrl+C during a run if you want to cancel.")
-    print("")
-    print("Examples:")
-    print(f"  python {DISPLAY_SCRIPT_NAME}")
-    print(rf"  python {DISPLAY_SCRIPT_NAME} report.pdf")
-    print(rf"  python {DISPLAY_SCRIPT_NAME} report.pdf md_output")
-    print(rf"  python {DISPLAY_SCRIPT_NAME} --pdf-mode ocr scanned.pdf")
-    print(rf"  python {DISPLAY_SCRIPT_NAME} --system-report")
 
 
 def _print_runtime_status(runtime):
@@ -764,109 +632,78 @@ def _print_runtime_status(runtime):
 
 
 def _parse_args(argv):
-    args = {
-        "input_path": None,
-        "output_dir": OUTPUT_DIR,
-        "pdf_mode": "auto",
-        "unsafe": False,
-        "force_full_ocr": False,
-        "system_report": False,
-        "help": False,
-    }
-
-    positionals = []
-    i = 0
-    while i < len(argv):
-        token = argv[i]
-        if token in {"-h", "--help"}:
-            args["help"] = True
-        elif token == "--unsafe":
-            args["unsafe"] = True
-        elif token == "--force-full-ocr":
-            args["force_full_ocr"] = True
-        elif token == "--pdf-text":
-            args["pdf_mode"] = "text"
-        elif token == "--pdf-ocr":
-            args["pdf_mode"] = "ocr"
-        elif token.startswith("--pdf-mode="):
-            args["pdf_mode"] = token.split("=", 1)[1].strip().lower()
-        elif token == "--pdf-mode":
-            if i + 1 >= len(argv):
-                raise ValueError("--pdf-mode requires one of: auto, text, ocr")
-            args["pdf_mode"] = argv[i + 1].strip().lower()
-            i += 1
-        elif token == "--system-report":
-            args["system_report"] = True
-        else:
-            positionals.append(token)
-        i += 1
-
-    if args["pdf_mode"] not in {"auto", "text", "ocr"}:
-        raise ValueError("PDF mode must be one of: auto, text, ocr")
-
-    if positionals:
-        args["input_path"] = positionals[0]
-    if len(positionals) > 1:
-        args["output_dir"] = Path(positionals[1])
-
+    parser = argparse.ArgumentParser(
+        prog=DISPLAY_SCRIPT_NAME,
+        description="Convert PDFs, images and DOCX files to Markdown locally.",
+        allow_abbrev=False,
+    )
+    parser.add_argument("input_path", nargs="?", help="file or folder (default: this script's folder)")
+    parser.add_argument(
+        "output_dir", nargs="?", type=Path, default=OUTPUT_DIR, help="output folder (default: md_output)"
+    )
+    parser.add_argument("--system-report", action="store_true", help="show CPU, memory and model cache information")
+    parser.add_argument("--unsafe", action="store_true", help="bypass OCR memory, size and page limits")
+    parser.add_argument("--overwrite", action="store_true", help="replace existing Markdown after a successful conversion")
+    parser.add_argument("--force-full-ocr", action="store_true", help="use OCR on the entire page")
+    parser.add_argument(
+        "--pdf-mode", type=str.lower, choices=("auto", "text", "ocr"), default="auto",
+        help="choose PDF processing mode",
+    )
+    parser.add_argument("--pdf-text", dest="pdf_mode", action="store_const", const="text", help="alias for --pdf-mode text")
+    parser.add_argument("--pdf-ocr", dest="pdf_mode", action="store_const", const="ocr", help="alias for --pdf-mode ocr")
+    args = parser.parse_intermixed_args(argv)
+    if args.pdf_mode == "text" and args.force_full_ocr:
+        parser.error("--force-full-ocr conflicts with text PDF mode")
     return args
 
 
+def _convert_file(source, args):
+    try:
+        convert_document_to_markdown(
+            source,
+            args.output_dir,
+            unsafe=args.unsafe,
+            force_full_ocr=args.force_full_ocr,
+            pdf_mode=args.pdf_mode,
+            overwrite=args.overwrite,
+        )
+    except Exception as exc:
+        print(f"ERROR: {source.name}: {exc}", file=sys.stderr)
+        return False
+
+    return True
+
+
 def main(argv=None):
-    argv = sys.argv[1:] if argv is None else argv
-    args = _parse_args(argv)
-
-    if args["help"]:
-        _print_help()
-        return 0
-
-    if args["system_report"]:
+    args = _parse_args(sys.argv[1:] if argv is None else argv)
+    if args.system_report:
         _print_system_report()
         return 0
 
-    batch_start = time.time()
+    source = Path(args.input_path).expanduser() if args.input_path else SCRIPT_DIR
+    if not source.is_dir():
+        return 0 if _convert_file(source, args) else 1
 
-    if args["input_path"]:
-        result = convert_document_to_markdown(
-            args["input_path"],
-            args["output_dir"],
-            unsafe=args["unsafe"],
-            force_full_ocr=args["force_full_ocr"],
-            pdf_mode=args["pdf_mode"],
-        )
-        return 0 if result else 1
-
-    files = [file for file in SCRIPT_DIR.iterdir() if file.suffix.lower() in SUPPORTED_EXTENSIONS]
+    files = sorted(
+        (file for file in source.iterdir() if file.is_file() and file.suffix.lower() in SUPPORTED_EXTENSIONS),
+        key=lambda file: (file.name.casefold(), file.name),
+    )
     if not files:
-        print(f"No supported files found in {SCRIPT_DIR}")
+        print(f"No supported files found in {source}")
         return 0
 
-    print(f"\nFound {len(files)} file(s) to convert.")
-    print("Press Ctrl+C at any time to stop the run.")
-    ok, failed = 0, 0
+    output_names = Counter(file.stem.casefold() for file in files)
+    converted = 0
+    for file in files:
+        if output_names[file.stem.casefold()] > 1:
+            print(
+                f"ERROR: {file.name}: multiple inputs map to the same Markdown name. "
+                "Convert them to separate folders.",
+                file=sys.stderr,
+            )
+            continue
+        converted += _convert_file(file, args)
 
-    for i, file in enumerate(files):
-        result = convert_document_to_markdown(
-            file,
-            OUTPUT_DIR,
-            unsafe=args["unsafe"],
-            force_full_ocr=args["force_full_ocr"],
-            pdf_mode=args["pdf_mode"],
-        )
-        if result:
-            ok += 1
-        else:
-            failed += 1
-
-        if i < len(files) - 1:
-            remaining = len(files) - i - 1
-            print(f"  Next: {files[i + 1].name}  ({remaining} file(s) remaining)")
-
-    total_elapsed = time.time() - batch_start
-    mins, secs = divmod(int(total_elapsed), 60)
-    time_str = f"{mins}m {secs}s" if mins else f"{secs:.1f}s"
-    print(f"\n{'#' * 60}")
-    print(f"  ALL DONE - {ok} converted, {failed} failed")
-    print(f"  Total time: {time_str}")
-    print(f"{'#' * 60}\n")
+    failed = len(files) - converted
+    print(f"\n{converted} converted, {failed} failed.")
     return 1 if failed else 0

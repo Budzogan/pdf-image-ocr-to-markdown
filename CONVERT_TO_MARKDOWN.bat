@@ -42,6 +42,13 @@ if errorlevel 1 (
     exit /b 0
 )
 
+python -c "import sys; sys.exit(sys.version_info < (3, 10))"
+if errorlevel 1 (
+    echo ERROR: Python 3.10 or later is required. The recommended version is 3.11.
+    pause
+    exit /b 1
+)
+
 set "VENV_DIR=%~dp0.venv"
 set "VENV_PYTHON=%VENV_DIR%\Scripts\python.exe"
 
@@ -64,16 +71,6 @@ call :progress "Installing Python libraries"
 if errorlevel 1 (
     echo.
     echo ERROR: Failed to install required libraries.
-    pause
-    exit /b 1
-)
-
-set "PROGRESS=65"
-call :progress "Preparing Docling OCR models"
-"%VENV_PYTHON%" prepare_models.py "%~dp0docling_models"
-if errorlevel 1 (
-    echo.
-    echo ERROR: Failed to prepare Docling models.
     pause
     exit /b 1
 )
