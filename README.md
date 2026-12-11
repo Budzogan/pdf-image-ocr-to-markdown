@@ -68,12 +68,7 @@ python -m pytest
 
 The suite generates PDF and DOCX fixtures and substitutes the OCR path in routing tests. It can run without fetching model weights. With lightweight dependencies installed, `python -m unittest discover -s tests` is also available. [GitHub Actions](.github/workflows/test.yml) tests Ubuntu and Windows.
 
-## Handover for the next AI
-
-- The CLI entry is [convert_to_markdown.py](convert_to_markdown.py). The implementation lives in [scan_to_markdown_docling.py](scan_to_markdown_docling.py), with model prefetch in [prepare_docling_models.py](prepare_docling_models.py). The lightweight path keeps Docling imports lazy. Preserve that boundary when changing dependencies or imports.
-- Protect existing Markdown, referenced images and staged conversion outputs through successful, failed and interrupted runs. Keep auto routing across all pages, explicit text/OCR overrides and same-stem conflict handling visible in the CLI tests.
-- Start with [routing tests](tests/test_pdf_has_embedded_text.py), [CLI workflow tests](tests/test_cli_workflow.py), [import isolation](tests/test_import_isolation.py) and [Docling export tests](tests/test_docling_export.py). Changes that affect real OCR quality also need a focused run on a small synthetic or publicly shareable scan with the model cache set up. [736b5da](https://github.com/Budzogan/pdf-image-ocr-to-markdown/commit/736b5da3) is the baseline for the December routing and output-protection changes.
-- For issue reports use a shareable sample, OS and Python version, exact command and output. [Report an issue](https://github.com/Budzogan/pdf-image-ocr-to-markdown/issues)
+For issue reports use a shareable sample, OS and Python version, exact command and output. [Report an issue](https://github.com/Budzogan/pdf-image-ocr-to-markdown/issues)
 
 ## License
 
