@@ -27,6 +27,38 @@ python -m pip install -r requirements.txt
 
 Docling downloads its layout, table and OCR models on first use, from Hugging Face and ModelScope. To fetch them in advance, run `python prepare_models.py` while online; it saves them in `docling_models/`. To reuse a cache elsewhere, set `DOCLING_ARTIFACTS_PATH` before running the converter.
 
+### Linux
+
+You need Python 3.10 or later, about 3 GB of free disk space for the libraries and models, and 8 GB of RAM for OCR. There is no launcher script, so run these steps in order.
+
+```bash
+# 1. System packages (Ubuntu and Debian)
+sudo apt update && sudo apt install git python3-venv
+
+# 2. Get the code
+git clone https://github.com/Budzogan/pdf-image-ocr-to-markdown.git
+cd pdf-image-ocr-to-markdown
+
+# 3. Create and activate a virtual environment
+python3 -m venv .venv
+source .venv/bin/activate
+
+# 4. Install the CPU build of PyTorch first. The converter does not use a GPU,
+#    and the default build adds several GB of NVIDIA libraries.
+python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+
+# 5. Install the converter's libraries
+python -m pip install -r requirements.txt
+
+# 6. Download the OCR models (optional; otherwise downloaded on first use)
+python prepare_models.py
+
+# 7. Convert
+python convert_to_markdown.py "report.pdf"
+```
+
+The result is saved in `md_output/`. In a new terminal, run `source .venv/bin/activate` from the project folder again before converting. For embedded PDF text and DOCX only, skip steps 4 and 6 and install `requirements-text.txt` in step 5.
+
 ## Convert
 
 ```bash
