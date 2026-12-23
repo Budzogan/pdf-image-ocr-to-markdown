@@ -52,18 +52,6 @@ class PdfRoutingTests(unittest.TestCase):
         ocr.assert_not_called()
         self.assertEqual(Path(output).read_text(encoding="utf-8"), "<!-- Page 1 -->\n\nHi\n\n<!-- Page 3 -->\n\nEnd")
 
-    def test_late_scanned_page_with_embedded_header_routes_to_ocr(self):
-        make_pdf(self.source, [("Digital page", False)] * 6 + [("Page 7", True)])
-
-        def write_ocr(source, output, images, unsafe, full_page):
-            output.write_text("OCR output", encoding="utf-8")
-
-        with patch.object(converter, "_run_ocr", side_effect=write_ocr) as ocr:
-            output = converter.convert_document_to_markdown(self.source)
-
-        ocr.assert_called_once()
-        self.assertEqual(Path(output).read_text(encoding="utf-8"), "OCR output")
-
     def test_forced_text_and_full_page_ocr_override_auto_routing(self):
         make_pdf(self.source, [("Hi", False), ("", True)])
         output = converter.convert_document_to_markdown(self.source, self.root / "text", pdf_mode="text")

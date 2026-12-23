@@ -259,23 +259,40 @@ def _convert_pdf(source, md_path, images_dir, unsafe, force_full_ocr, pdf_mode):
     if pdf_mode == "text" and force_full_ocr:
         raise ValueError("Text mode cannot be combined with --force-full-ocr.")
 
-    if pdf_mode == "text" or (pdf_mode == "auto" and not force_full_ocr):
-        markdown = _convert_pdf_with_text_extractors(source, detect_scans=pdf_mode == "auto")
-        if markdown:
-            md_path.write_text(markdown, encoding="utf-8")
-            return
-        if pdf_mode == "text":
+    if pdf_mode == "text":
+        markdown = _convert_pdf_with_text_extractors(source)
+        if not markdown:
             raise ValueError("No embedded text could be extracted. Use --pdf-ocr for scans.")
+        md_path.write_text(markdown, encoding="utf-8")
+        return
+
+    if pdf_mode == "auto" and not force_full_ocr:
+        try:
+            pages, scanned = _read_pdf_pages(source, detect_scans=True)
+        except Exception as exc:
+            print(f"  PDFium could not read {source.name}: {exc}", file=sys.stderr)
+        else:
+            if scanned:
+                pages.update(_run_ocr_pages(source, scanned, md_path, images_dir, unsafe))
+            elif pages:
+                print("  Extractor: PDFium")
+            else:
+                print("  No text or scanned pages found. The Markdown is empty; try --pdf-ocr.")
+            md_path.write_text(_join_pages(pages), encoding="utf-8")
+            return
 
     _run_ocr(source, md_path, images_dir, unsafe, force_full_ocr)
 
 
-def _run_ocr(source, md_path, images_dir, unsafe, force_full_ocr):
+def _require_docling():
     from importlib.util import find_spec
 
     if find_spec("docling") is None:
         raise RuntimeError("OCR needs Docling. Install it with python -m pip install -r requirements.txt.")
 
+
+def _run_ocr(source, md_path, images_dir, unsafe, force_full_ocr):
+    _require_docling()
     total_pages = _preflight_source(source, unsafe=unsafe)
     runtime = _get_runtime_guardrails(unsafe=unsafe)
     print("  Processing with Docling OCR...")
@@ -283,6 +300,31 @@ def _run_ocr(source, md_path, images_dir, unsafe, force_full_ocr):
     _convert_with_docling(
         source, md_path, images_dir, runtime["threads"], unsafe, force_full_ocr, total_pages
     )
+
+
+def _run_ocr_pages(source, page_numbers, md_path, images_dir, unsafe):
+    """OCR the listed pages of a PDF and return {page number: markdown}."""
+    _require_docling()
+    _preflight_source(source, unsafe=unsafe, ocr_page_count=len(page_numbers))
+    runtime = _get_runtime_guardrails(unsafe=unsafe)
+    print(f"  Processing {len(page_numbers)} scanned page(s) with Docling OCR...")
+    _print_runtime_status(runtime)
+
+    pages = {}
+    # One call per page: within a single call Docling can join a paragraph
+    # across pages, which would lose the page boundary.
+    for position, number in enumerate(page_numbers, start=1):
+        print(f"  OCR page {number} ({position}/{len(page_numbers)})")
+        # Staged beside md_path so relative image links stay the same.
+        page_md = md_path.with_name(f"page-{number}.md")
+        _convert_with_docling(
+            source, page_md, images_dir, runtime["threads"], unsafe, False, None, page_number=number
+        )
+        markdown = page_md.read_text(encoding="utf-8").strip()
+        page_md.unlink()
+        if markdown:
+            pages[number] = markdown
+    return pages
 
 
 def _get_runtime_guardrails(unsafe=False):
@@ -326,7 +368,7 @@ def _get_runtime_guardrails(unsafe=False):
     }
 
 
-def _preflight_source(source, unsafe=False):
+def _preflight_source(source, unsafe=False, ocr_page_count=None):
     size_mb = source.stat().st_size / (1024 * 1024)
     suffix = source.suffix.lower()
 
@@ -349,11 +391,14 @@ def _preflight_source(source, unsafe=False):
             "Use --unsafe to override."
         )
 
-    page_count = _get_pdf_page_count(source)
+    if ocr_page_count is None:
+        page_count, what = _get_pdf_page_count(source), "pages"
+    else:
+        page_count, what = ocr_page_count, "pages that need OCR"
     if page_count > SAFE_MAX_PDF_PAGES and not unsafe:
         raise RuntimeError(
-            f"{source.name} has {page_count} pages. "
-            f"Safe mode blocks PDFs over {SAFE_MAX_PDF_PAGES} pages. "
+            f"{source.name} has {page_count} {what}. "
+            f"Safe mode blocks OCR of more than {SAFE_MAX_PDF_PAGES} pages. "
             "Use --unsafe to override."
         )
 
@@ -390,42 +435,47 @@ def _page_looks_scanned(page, text):
     return False
 
 
-def _convert_pdf_with_text_extractors(source, detect_scans=False):
+def _convert_pdf_with_text_extractors(source):
     try:
-        markdown = _convert_pdf_with_pdfium(source, detect_scans)
+        markdown = _convert_pdf_with_pdfium(source)
     except Exception as exc:
         print(f"  PDFium could not read {source.name}: {exc}", file=sys.stderr)
     else:
         if markdown:
             print("  Extractor: PDFium")
             return markdown
-        if detect_scans:
-            return None
 
-    if not detect_scans:
-        markdown = _convert_pdf_with_pdfplumber(source)
-        if markdown:
-            print("  Extractor: pdfplumber")
-        return markdown
-
-    return None
+    markdown = _convert_pdf_with_pdfplumber(source)
+    if markdown:
+        print("  Extractor: pdfplumber")
+    return markdown
 
 
-def _convert_pdf_with_pdfium(source, detect_scans=False):
+def _convert_pdf_with_pdfium(source):
+    pages, _ = _read_pdf_pages(source)
+    return _join_pages(pages)
+
+
+def _read_pdf_pages(source, detect_scans=False):
+    """Return ({page number: embedded text}, [page numbers that need OCR])."""
     import pypdfium2
 
-    pages = []
+    pages = {}
+    scanned = []
     with pypdfium2.PdfDocument(source) as pdf:
-        for index, page in enumerate(pdf, start=1):
+        for number, page in enumerate(pdf, start=1):
             with closing(page), closing(page.get_textpage()) as text_page:
                 text = _normalize_pdf_text_to_markdown(text_page.get_text_bounded())
                 if detect_scans and _page_looks_scanned(page, text):
-                    print(f"  Page {index} appears to need OCR.")
-                    return None
-            if text:
-                pages.append(f"<!-- Page {index} -->\n\n{text}")
+                    scanned.append(number)
+                elif text:
+                    pages[number] = text
 
-    return "\n\n".join(pages)
+    return pages, scanned
+
+
+def _join_pages(pages):
+    return "\n\n".join(f"<!-- Page {number} -->\n\n{pages[number]}" for number in sorted(pages))
 
 
 def _convert_pdf_with_pdfplumber(source):
@@ -504,23 +554,30 @@ def _build_docling_converter(threads, force_full_ocr=False):
     return converter
 
 
-def _convert_with_docling(source, md_path, images_dir, threads, unsafe, force_full_ocr, total_pages):
+def _convert_with_docling(
+    source, md_path, images_dir, threads, unsafe, force_full_ocr, total_pages, page_number=None
+):
     from docling.datamodel.base_models import ConversionStatus
     from docling_core.types.doc import ImageRefMode
 
     converter = _build_docling_converter(threads=threads, force_full_ocr=force_full_ocr)
     limited_pdf = source.suffix.lower() == ".pdf" and not unsafe
+    name = source.name
+    limits = {
+        "max_num_pages": SAFE_MAX_PDF_PAGES if limited_pdf else sys.maxsize,
+        "max_file_size": SAFE_MAX_PDF_MB * 1024 * 1024 if limited_pdf else sys.maxsize,
+    }
+    if page_number is not None:
+        # Docling compares max_num_pages with the whole document, not page_range.
+        # The OCR page limit has already been checked by _preflight_source.
+        limits.update(max_num_pages=sys.maxsize, page_range=(page_number, page_number))
+        name = f"{source.name} page {page_number}"
 
     with _docling_progress(total_pages=total_pages):
-        result = converter.convert(
-            str(source),
-            raises_on_error=False,
-            max_num_pages=SAFE_MAX_PDF_PAGES if limited_pdf else sys.maxsize,
-            max_file_size=SAFE_MAX_PDF_MB * 1024 * 1024 if limited_pdf else sys.maxsize,
-        )
+        result = converter.convert(str(source), raises_on_error=False, **limits)
         if result.status != ConversionStatus.SUCCESS:
             details = "; ".join(str(error) for error in result.errors[:3])
-            message = f"Docling reported {result.status.value} for {source.name}."
+            message = f"Docling reported {result.status.value} for {name}."
             raise RuntimeError(f"{message} {details}".rstrip())
 
     result.document.save_as_markdown(

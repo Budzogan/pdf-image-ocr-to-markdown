@@ -5,7 +5,7 @@ A local converter for making scanned PDFs, photographs and Word documents usable
 | Input | Processing |
 | --- | --- |
 | Digital PDF | Extracts embedded text, normally with PDFium, and writes original page numbers in Markdown comments |
-| Scanned or mixed PDF | Uses Docling with RapidOCR on the CPU when automatic routing detects scanned content or OCR is requested |
+| Scanned or mixed PDF | Uses Docling with RapidOCR on the CPU for the pages detected as scanned, and embedded text extraction for the rest. `--pdf-ocr` and `--force-full-ocr` send the whole document to Docling |
 | PNG, JPG, JPEG, TIFF, TIF, BMP, WebP | Uses Docling OCR and layout extraction |
 | DOCX | Uses python-docx for document-body paragraphs, headings, basic lists, tables and inline images. Tracked changes are read as accepted; text boxes are not extracted |
 
@@ -55,9 +55,11 @@ Existing Markdown is protected by default. Exit codes are `0` for success, `1` i
 
 ## OCR limits
 
-Automatic PDF detection checks every page for scans. For missed content on a mixed document, use `--pdf-ocr`. Use `--force-full-ocr` if OCR also needs to cover existing text areas. Extraction quality depends on scan quality and page layout.
+Automatic mode checks every page and runs OCR only on those that look scanned. The results are merged in page order, with a `<!-- Page N -->` comment before each page that has content. Each scanned page is converted on its own, so a paragraph or table that continues onto the next page stays split. If OCR fails on any page, the whole conversion fails and existing output is left unchanged.
 
-The OCR path uses up to four CPU threads. It checks for at least 8 GiB reported RAM and 4 GiB available RAM, and limits PDFs to 150 MiB and 150 pages and images to 25 MiB. `--unsafe` bypasses those resource checks.
+For content that automatic detection misses, use `--pdf-ocr`. Use `--force-full-ocr` if OCR also needs to cover existing text areas. Extraction quality depends on scan quality and page layout.
+
+The OCR path uses up to four CPU threads. It checks for at least 8 GiB reported RAM and 4 GiB available RAM, and limits PDFs to 150 MiB and 150 OCR pages and images to 25 MiB. In automatic mode only the scanned pages count towards the page limit; with `--pdf-ocr` or `--force-full-ocr` every page counts. `--unsafe` bypasses those resource checks.
 
 ## Development
 
