@@ -1,4 +1,5 @@
 import argparse
+import inspect
 from pathlib import Path
 
 from scan_to_markdown_docling import MODEL_DIR
@@ -9,25 +10,19 @@ def main(argv=None):
     parser.add_argument("model_dir", nargs="?", type=Path, default=MODEL_DIR)
     args = parser.parse_args(argv)
 
-    from docling.datamodel.pipeline_options import LayoutOptions
-    from docling.models.stages.layout.layout_model import LayoutModel
-    from docling.models.stages.ocr.rapid_ocr_model import RapidOcrModel
-    from docling.models.stages.table_structure.table_structure_model import TableStructureModel
+    from docling.utils.model_downloader import download_models
 
     model_dir = args.model_dir.expanduser().resolve()
     print(f"Preparing Docling models in {model_dir}")
-    LayoutModel.download_models(
-        local_dir=model_dir / LayoutOptions().model_spec.model_repo_folder,
-        progress=True,
-    )
-    TableStructureModel.download_models(
-        local_dir=model_dir / TableStructureModel._model_repo_folder,
-        progress=True,
-    )
-    RapidOcrModel.download_models(
-        backend="onnxruntime",
-        local_dir=model_dir / RapidOcrModel._model_repo_folder,
-        progress=True,
-    )
+
+    # Which models exist differs between Docling releases, so switch off every
+    # optional one and then enable the three the converter uses.
+    parameters = inspect.signature(download_models).parameters
+    options = {name: False for name in parameters if name.startswith("with_")}
+    options.update(with_layout=True, with_tableformer=True, with_rapidocr=True)
+    if "rapidocr_models" in parameters:
+        options["rapidocr_models"] = ["onnxruntime:ch"]
+
+    download_models(output_dir=model_dir, progress=True, **options)
     (model_dir / ".prepared").touch()
     print(f"Docling models are ready in {model_dir}")
