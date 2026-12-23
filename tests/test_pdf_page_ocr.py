@@ -11,6 +11,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from PIL import Image
+
 import scan_to_markdown_docling as converter
 from test_pdf_has_embedded_text import make_pdf
 
@@ -38,19 +40,23 @@ class FakeDocling:
         page = options.get("page_range", (0, 0))[0]
         text = "" if page in self.empty_pages else f"OCR of page {page}\n"
 
-        def save_as_markdown(md_path, artifacts_dir, image_mode):
-            markdown = text
-            if page in self.picture_pages:
-                folder = md_path.parent / artifacts_dir
-                folder.mkdir(exist_ok=True)
-                (folder / f"page-{page}.png").write_bytes(b"picture")
-                markdown += f"\n![Image]({artifacts_dir.as_posix()}/page-{page}.png)\n"
-            md_path.write_text(markdown, encoding="utf-8")
+        pictures = []
+        if page in self.picture_pages:
+            pictures.append(
+                SimpleNamespace(
+                    prov=[SimpleNamespace(page_no=page)],
+                    image=SimpleNamespace(uri=None),
+                    get_image=lambda document: Image.new("RGB", (4, 4)),
+                )
+            )
+
+        def export_to_markdown(image_mode):
+            return text + "".join(f"\n![Image]({picture.image.uri.as_posix()})\n" for picture in pictures)
 
         return SimpleNamespace(
             status=Status.PARTIAL_SUCCESS if page == self.failing_page else Status.SUCCESS,
             errors=[],
-            document=SimpleNamespace(save_as_markdown=save_as_markdown),
+            document=SimpleNamespace(pictures=pictures, export_to_markdown=export_to_markdown),
         )
 
     @property
@@ -107,7 +113,7 @@ class PageOcrTests(unittest.TestCase):
         links = re.findall(r"!\[Image\]\((.+?)\)", output.read_text(encoding="utf-8"))
         self.assertEqual(len(links), 2)
         for link in links:
-            self.assertEqual((self.out / link).read_bytes(), b"picture")
+            self.assertTrue((self.out / link).is_file(), link)
 
     def test_page_with_no_ocr_result_gets_no_page_comment(self):
         self.docling.empty_pages = {2}

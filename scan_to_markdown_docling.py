@@ -582,11 +582,28 @@ def _convert_with_docling(
             message = f"Docling reported {result.status.value} for {name}."
             raise RuntimeError(f"{message} {details}".rstrip())
 
-    result.document.save_as_markdown(
-        md_path,
-        artifacts_dir=Path(images_dir.name),
-        image_mode=ImageRefMode.REFERENCED,
+    _save_pictures(result.document, images_dir)
+    md_path.write_text(
+        result.document.export_to_markdown(image_mode=ImageRefMode.REFERENCED), encoding="utf-8"
     )
+
+
+def _save_pictures(document, images_dir):
+    """Save pictures under short names and point the document at them.
+
+    Docling's own export uses 81-character names, which can push a path past
+    the 260-character limit on Windows.
+    """
+    for index, picture in enumerate(document.pictures, start=1):
+        image = picture.get_image(document)
+        if image is None:
+            continue
+        # The page number keeps names unique across page-by-page calls.
+        page = picture.prov[0].page_no if picture.prov else 0
+        name = f"page{page}_{index}.png"
+        images_dir.mkdir(exist_ok=True)
+        image.save(images_dir / name, format="PNG")
+        picture.image.uri = Path(images_dir.name) / name
 
 
 def _convert_with_python_docx(source, images_dir):
