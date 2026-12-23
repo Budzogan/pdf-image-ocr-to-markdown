@@ -52,12 +52,50 @@ class CliWorkflowTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("00-corrupt.docx", result.stderr)
         self.assertIn("multiple inputs map", result.stderr)
-        self.assertIn("1 converted, 3 failed.", result.stdout)
+        self.assertIn("1 converted, 0 skipped, 3 failed.", result.stdout)
         self.assertEqual([path.name for path in self.out.iterdir()], ["valid.md"])
         self.assertEqual(
             (self.out / "valid.md").read_text(encoding="utf-8"),
             "First paragraph.\n\nSecond paragraph.\n",
         )
+
+    def test_batch_rerun_skips_existing_output(self):
+        make_docx(self.root / "old.docx", "Old.")
+        self.assertEqual(self.run_cli(self.root, self.out).returncode, 0)
+        (self.out / "old.md").write_text("Edited by hand", encoding="utf-8")
+        make_docx(self.root / "new.docx", "New.")
+
+        result = self.run_cli(self.root, self.out)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("1 converted, 1 skipped, 0 failed.", result.stdout)
+        self.assertEqual((self.out / "old.md").read_text(encoding="utf-8"), "Edited by hand")
+        self.assertEqual((self.out / "new.md").read_text(encoding="utf-8"), "New.\n")
+
+    def test_saves_without_hard_link_support(self):
+        source = self.root / "report.docx"
+        make_docx(source, "Content.")
+
+        with patch.object(converter.os, "link", side_effect=OSError("unsupported")):
+            output = converter.convert_document_to_markdown(source, self.out)
+
+        self.assertEqual(Path(output).read_text(encoding="utf-8"), "Content.\n")
+        self.assertEqual(list(self.out.iterdir()), [Path(output)])
+
+    def test_fallback_never_replaces_a_file_created_during_conversion(self):
+        source = self.root / "report.docx"
+        make_docx(source, "Content.")
+        target = self.out.resolve() / "report.md"
+
+        def create_then_fail(staged, destination):
+            target.write_text("Other run", encoding="utf-8")
+            raise OSError("unsupported")
+
+        with patch.object(converter.os, "link", side_effect=create_then_fail):
+            with self.assertRaises(FileExistsError):
+                converter.convert_document_to_markdown(source, self.out)
+
+        self.assertEqual(target.read_text(encoding="utf-8"), "Other run")
 
     def test_existing_markdown_requires_overwrite(self):
         source = self.root / "report.docx"

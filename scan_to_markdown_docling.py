@@ -221,8 +221,7 @@ def convert_document_to_markdown(
             if overwrite:
                 staged_md.replace(md_path)
             else:
-                # The filesystem rejects an existing path, including a concurrent conversion.
-                os.link(staged_md, md_path)
+                _publish_new_file(staged_md, md_path)
         except OSError:
             if published_assets.is_dir():
                 shutil.rmtree(published_assets)
@@ -230,6 +229,28 @@ def convert_document_to_markdown(
 
     print(f"  Saved {md_path} ({time.monotonic() - started:.1f}s)")
     return str(md_path)
+
+
+def _publish_new_file(staged, target):
+    """Move staged output into place without ever replacing an existing file."""
+    try:
+        # A hard link is atomic and fails if the target exists.
+        os.link(staged, target)
+        return
+    except FileExistsError:
+        raise
+    except OSError:
+        pass  # exFAT, FAT32 and some network shares have no hard links.
+
+    created = False
+    try:
+        with staged.open("rb") as reader, target.open("xb") as writer:
+            created = True
+            shutil.copyfileobj(reader, writer)
+    except BaseException:
+        if created:
+            target.unlink(missing_ok=True)
+        raise
 
 
 def _convert_pdf(source, md_path, images_dir, unsafe, force_full_ocr, pdf_mode):
@@ -517,6 +538,8 @@ def _convert_with_python_docx(source, images_dir):
     from docx.text.paragraph import Paragraph
 
     doc = Document(str(source))
+    _accept_docx_revisions_and_unwrap(doc.element.body)
+    numbering = _get_docx_numbering(doc)
     md_lines = []
     heading_map = {"Title": "# ", "Subtitle": "## "}
     heading_map.update({f"Heading {level}": "#" * level + " " for level in range(1, 7)})
@@ -544,14 +567,24 @@ def _convert_with_python_docx(source, images_dir):
             style_id = style.style_id if style else ""
             heading = heading_map.get(style_name, "")
             num_pr = element.find(f"./{qn('w:pPr')}/{qn('w:numPr')}")
-            is_list = not heading and (num_pr is not None or style_id.startswith(("ListBullet", "ListNumber")))
+            num_id = num_pr.find(qn("w:numId")) if num_pr is not None else None
+            num_id = num_id.get(qn("w:val")) if num_id is not None else None
+            # numId 0 is how Word switches numbering off for a paragraph.
+            is_list = (
+                not heading
+                and num_id != "0"
+                and (num_pr is not None or style_id.startswith(("ListBullet", "ListNumber")))
+            )
             if md_lines and not (in_list and is_list):
                 md_lines.append("")
 
             if is_list:
                 ilvl = num_pr.find(qn("w:ilvl")) if num_pr is not None else None
                 level = int(ilvl.get(qn("w:val"), 0)) if ilvl is not None else 0
-                marker = "1." if style_id.startswith("ListNumber") else "-"
+                number_format = _get_docx_number_format(numbering, num_id, str(level))
+                if number_format is None:
+                    number_format = "decimal" if style_id.startswith("ListNumber") else "bullet"
+                marker = "-" if number_format in ("bullet", "none") else "1."
                 md_lines.append(f"{'    ' * level}{marker} {content}")
             else:
                 md_lines.append(f"{heading}{content}")
@@ -572,6 +605,77 @@ def _convert_with_python_docx(source, images_dir):
             in_list = False
 
     return "\n".join(md_lines) + "\n" if md_lines else ""
+
+
+def _accept_docx_revisions_and_unwrap(body):
+    """Edit the in-memory XML so python-docx sees the document's current text.
+
+    python-docx skips anything inside content controls, tracked insertions and
+    similar wrappers, so lift their children up and drop deleted content.
+    """
+    from docx.oxml.ns import qn
+
+    removed = {qn("w:del"), qn("w:moveFrom")}
+    wrappers = {qn(f"w:{name}") for name in ("sdt", "ins", "moveTo", "smartTag", "customXml", "fldSimple")}
+    properties = {qn(f"w:{name}") for name in ("sdtPr", "sdtEndPr", "smartTagPr", "customXmlPr", "fldData")}
+
+    # Reverse document order handles nested wrappers from the inside out.
+    for element in reversed(list(body.iter())):
+        parent = element.getparent()
+        if element.tag in removed:
+            parent.remove(element)
+        elif element.tag in wrappers:
+            children = []
+            for child in element:
+                if child.tag == qn("w:sdtContent"):
+                    children.extend(child)
+                elif child.tag not in properties:
+                    children.append(child)
+            for child in children:
+                element.addprevious(child)
+            parent.remove(element)
+
+
+def _get_docx_numbering(doc):
+    from docx.opc.constants import RELATIONSHIP_TYPE
+
+    try:
+        return doc.part.part_related_by(RELATIONSHIP_TYPE.NUMBERING).element
+    except KeyError:
+        return None
+
+
+def _get_docx_number_format(numbering, num_id, level):
+    """Return Word's number format for a list level, or None if it is not defined."""
+    from docx.oxml.ns import qn
+
+    if numbering is None or num_id is None:
+        return None
+
+    def find_by(parent, tag, attribute, value):
+        return next((item for item in parent.findall(qn(tag)) if item.get(qn(attribute)) == value), None)
+
+    num = find_by(numbering, "w:num", "w:numId", num_id)
+    if num is None:
+        return None
+
+    definition = None
+    override = find_by(num, "w:lvlOverride", "w:ilvl", level)
+    if override is not None:
+        definition = override.find(qn("w:lvl"))
+    if definition is None:
+        reference = num.find(qn("w:abstractNumId"))
+        if reference is None:
+            return None
+        abstract = find_by(numbering, "w:abstractNum", "w:abstractNumId", reference.get(qn("w:val")))
+        if abstract is None:
+            return None
+        definition = find_by(abstract, "w:lvl", "w:ilvl", level)
+    if definition is None:
+        return None
+
+    number_format = definition.find(qn("w:numFmt"))
+    return number_format.get(qn("w:val")) if number_format is not None else None
 
 
 def _extract_docx_paragraph_content(para, images_name, image_map):
@@ -694,6 +798,7 @@ def main(argv=None):
 
     output_names = Counter(file.stem.casefold() for file in files)
     converted = 0
+    skipped = 0
     for file in files:
         if output_names[file.stem.casefold()] > 1:
             print(
@@ -702,8 +807,13 @@ def main(argv=None):
                 file=sys.stderr,
             )
             continue
+        existing = Path(args.output_dir).expanduser() / f"{file.stem}.md"
+        if not args.overwrite and existing.is_file() and not existing.is_symlink():
+            print(f"Skipped {file.name}: {existing.name} already exists. Use --overwrite to replace it.")
+            skipped += 1
+            continue
         converted += _convert_file(file, args)
 
-    failed = len(files) - converted
-    print(f"\n{converted} converted, {failed} failed.")
+    failed = len(files) - converted - skipped
+    print(f"\n{converted} converted, {skipped} skipped, {failed} failed.")
     return 1 if failed else 0

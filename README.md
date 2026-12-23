@@ -7,7 +7,7 @@ A local converter for making scanned PDFs, photographs and Word documents usable
 | Digital PDF | Extracts embedded text, normally with PDFium, and writes original page numbers in Markdown comments |
 | Scanned or mixed PDF | Uses Docling with RapidOCR on the CPU when automatic routing detects scanned content or OCR is requested |
 | PNG, JPG, JPEG, TIFF, TIF, BMP, WebP | Uses Docling OCR and layout extraction |
-| DOCX | Uses python-docx for document-body paragraphs, headings, basic lists, tables and inline images |
+| DOCX | Uses python-docx for document-body paragraphs, headings, basic lists, tables and inline images. Tracked changes are read as accepted; text boxes are not extracted |
 
 ## Install
 
@@ -49,7 +49,7 @@ python convert_to_markdown.py --force-full-ocr "scan.pdf"
 python convert_to_markdown.py --pdf-text "report.pdf"
 ```
 
-`--pdf-mode` also accepts `auto`, `text` and `ocr`. Use `--help` for flags and `--system-report` for CPU, memory and model cache information. With no input argument the converter scans its own folder. Folder mode is non-recursive and continues when an input fails. Same-stem inputs need separate destinations or a rename. Keep referenced `*_images` folders with the Markdown. A successful rerun can create a new image folder.
+`--pdf-mode` also accepts `auto`, `text` and `ocr`. Use `--help` for flags and `--system-report` for CPU, memory and model cache information. With no input argument the converter scans its own folder. Folder mode is non-recursive, continues when an input fails, and skips inputs whose Markdown already exists (use `--overwrite` to convert them again). Same-stem inputs need separate destinations or a rename. Keep referenced `*_images` folders with the Markdown. A successful rerun can create a new image folder.
 
 Existing Markdown is protected by default. Exit codes are `0` for success, `1` if conversion failed, `2` for invalid arguments and `130` for interruption.
 
