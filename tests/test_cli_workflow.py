@@ -80,7 +80,7 @@ class CliWorkflowTests(unittest.TestCase):
             output = converter.convert_document_to_markdown(source, self.out)
 
         self.assertEqual(Path(output).read_text(encoding="utf-8"), "Content.\n")
-        self.assertEqual(list(self.out.iterdir()), [Path(output)])
+        self.assertEqual([path.name for path in self.out.iterdir()], ["report.md"])
 
     def test_fallback_never_replaces_a_file_created_during_conversion(self):
         source = self.root / "report.docx"
