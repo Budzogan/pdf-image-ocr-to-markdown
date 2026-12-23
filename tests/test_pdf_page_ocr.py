@@ -163,10 +163,26 @@ class PageOcrTests(unittest.TestCase):
 
     def test_ocr_mode_still_sends_the_whole_document_to_docling(self):
         output = self.convert([DIGITAL, SCAN], pdf_mode="ocr")
+        self.assertEqual(self.guardrails.call_args.kwargs["pages_in_one_call"], 2)
 
         self.assertEqual(len(self.docling.calls), 1)
         self.assertNotIn("page_range", self.docling.calls[0])
         self.assertEqual(output.read_text(encoding="utf-8"), "OCR of page 0\n")
+
+
+class LargeDocumentRamTests(unittest.TestCase):
+    def check(self, pages, free_gb, unsafe=False):
+        memory = SimpleNamespace(total=16 * 1024**3, available=free_gb * 1024**3)
+        with patch("psutil.virtual_memory", return_value=memory):
+            converter._get_runtime_guardrails(unsafe=unsafe, pages_in_one_call=pages)
+
+    def test_long_single_call_ocr_needs_six_gb_free(self):
+        with self.assertRaisesRegex(RuntimeError, "76 pages.*at least 6 GB"):
+            self.check(76, 5)
+        self.check(75, 5)
+        self.check(76, 6)
+        self.check(76, 5, unsafe=True)
+        self.check(None, 5)
 
 
 class DigitalPdfImportTests(unittest.TestCase):

@@ -32,6 +32,9 @@ DISPLAY_SCRIPT_NAME = "convert_to_markdown.py"
 
 MIN_TOTAL_RAM_GB = 8
 MIN_AVAILABLE_RAM_GB = 4
+# One Docling call keeps every page render, so long documents need more free RAM.
+LARGE_OCR_PAGES = 75
+LARGE_OCR_MIN_AVAILABLE_RAM_GB = 6
 LOW_RAM_WARNING_GB = 8
 SAFE_MAX_PDF_MB = 150
 SAFE_MAX_PDF_PAGES = 150
@@ -294,7 +297,7 @@ def _require_docling():
 def _run_ocr(source, md_path, images_dir, unsafe, force_full_ocr):
     _require_docling()
     total_pages = _preflight_source(source, unsafe=unsafe)
-    runtime = _get_runtime_guardrails(unsafe=unsafe)
+    runtime = _get_runtime_guardrails(unsafe=unsafe, pages_in_one_call=total_pages)
     print("  Processing with Docling OCR...")
     _print_runtime_status(runtime)
     _convert_with_docling(
@@ -327,7 +330,7 @@ def _run_ocr_pages(source, page_numbers, md_path, images_dir, unsafe):
     return pages
 
 
-def _get_runtime_guardrails(unsafe=False):
+def _get_runtime_guardrails(unsafe=False, pages_in_one_call=None):
     import psutil
 
     vm = psutil.virtual_memory()
@@ -354,6 +357,13 @@ def _get_runtime_guardrails(unsafe=False):
         raise RuntimeError(
             f"Only {available_ram_gb:.1f} GB RAM is free. OCR safe mode needs at least "
             f"{MIN_AVAILABLE_RAM_GB} GB free. Close other apps or use --unsafe."
+        )
+
+    large = pages_in_one_call is not None and pages_in_one_call > LARGE_OCR_PAGES
+    if large and available_ram_gb < LARGE_OCR_MIN_AVAILABLE_RAM_GB and not unsafe:
+        raise RuntimeError(
+            f"Only {available_ram_gb:.1f} GB RAM is free. OCR of {pages_in_one_call} pages in one run "
+            f"needs at least {LARGE_OCR_MIN_AVAILABLE_RAM_GB} GB free. Close other apps or use --unsafe."
         )
 
     if available_ram_gb < LOW_RAM_WARNING_GB:
