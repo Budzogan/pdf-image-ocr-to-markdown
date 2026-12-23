@@ -1,6 +1,7 @@
 """Page-by-page OCR of mixed PDFs, with generated PDFs and a stubbed Docling."""
 
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -30,6 +31,7 @@ class FakeDocling:
         self.calls = []
         self.failing_page = None
         self.empty_pages = set()
+        self.picture_pages = set()
 
     def convert(self, source, **options):
         self.calls.append(options)
@@ -37,7 +39,13 @@ class FakeDocling:
         text = "" if page in self.empty_pages else f"OCR of page {page}\n"
 
         def save_as_markdown(md_path, artifacts_dir, image_mode):
-            md_path.write_text(text, encoding="utf-8")
+            markdown = text
+            if page in self.picture_pages:
+                folder = md_path.parent / artifacts_dir
+                folder.mkdir(exist_ok=True)
+                (folder / f"page-{page}.png").write_bytes(b"picture")
+                markdown += f"\n![Image]({artifacts_dir.as_posix()}/page-{page}.png)\n"
+            md_path.write_text(markdown, encoding="utf-8")
 
         return SimpleNamespace(
             status=Status.PARTIAL_SUCCESS if page == self.failing_page else Status.SUCCESS,
@@ -90,6 +98,16 @@ class PageOcrTests(unittest.TestCase):
             "<!-- Page 6 -->\n\nDigital text",
         )
         self.assertEqual([path.name for path in self.out.iterdir()], ["sample.md"])
+
+    def test_pictures_from_all_ocr_pages_are_published_with_the_markdown(self):
+        self.docling.picture_pages = {2, 3}
+
+        output = self.convert([DIGITAL, SCAN, SCAN])
+
+        links = re.findall(r"!\[Image\]\((.+?)\)", output.read_text(encoding="utf-8"))
+        self.assertEqual(len(links), 2)
+        for link in links:
+            self.assertEqual((self.out / link).read_bytes(), b"picture")
 
     def test_page_with_no_ocr_result_gets_no_page_comment(self):
         self.docling.empty_pages = {2}

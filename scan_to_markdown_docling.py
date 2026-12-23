@@ -536,7 +536,9 @@ def _build_docling_converter(threads, force_full_ocr=False):
     pipeline_options.do_picture_classification = False
     pipeline_options.do_chart_extraction = False
     pipeline_options.generate_page_images = False
-    pipeline_options.generate_picture_images = False
+    pipeline_options.generate_picture_images = True
+    # 144 dpi pictures. Docling keeps page renders until a conversion call ends.
+    pipeline_options.images_scale = 2.0
     pipeline_options.ocr_options = RapidOcrOptions(backend="onnxruntime", force_full_page_ocr=force_full_ocr)
     pipeline_options.accelerator_options = AcceleratorOptions(
         num_threads=threads,

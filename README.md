@@ -59,6 +59,8 @@ Automatic mode checks every page and runs OCR only on those that look scanned. T
 
 For content that automatic detection misses, use `--pdf-ocr`. Use `--force-full-ocr` if OCR also needs to cover existing text areas. Extraction quality depends on scan quality and page layout.
 
+Pictures that Docling detects are saved at 144 dpi in the `*_images` folder and linked from the Markdown. Docling keeps page renders in memory until a conversion call ends, up to about 8 MB per A4 page. Automatic mode converts one PDF page per call, but `--pdf-ocr` and `--force-full-ocr` hold every page at once, roughly 1 GB for 150 pages on top of the models. With `--unsafe` and very long documents, watch free memory.
+
 The OCR path uses up to four CPU threads. It checks for at least 8 GiB reported RAM and 4 GiB available RAM, and limits PDFs to 150 MiB and 150 OCR pages and images to 25 MiB. In automatic mode only the scanned pages count towards the page limit; with `--pdf-ocr` or `--force-full-ocr` every page counts. `--unsafe` bypasses those resource checks.
 
 ## Development

@@ -3,6 +3,7 @@
 import sys
 import unittest
 from enum import Enum
+from importlib.util import find_spec
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -13,6 +14,19 @@ import scan_to_markdown_docling as converter
 class Status(Enum):
     SUCCESS = "success"
     PARTIAL_SUCCESS = "partial_success"
+
+
+@unittest.skipUnless(find_spec("docling"), "Docling is not installed")
+class DoclingPipelineOptionsTests(unittest.TestCase):
+    def test_pictures_are_generated_for_pdfs_and_images(self):
+        from docling.datamodel.base_models import InputFormat
+
+        with patch.dict(converter._DOCLING_CONVERTER_CACHE, clear=True):
+            backend = converter._build_docling_converter(threads=1)
+
+        for input_format in (InputFormat.PDF, InputFormat.IMAGE):
+            options = backend.format_to_options[input_format].pipeline_options
+            self.assertTrue(options.generate_picture_images)
 
 
 class DoclingExportTests(unittest.TestCase):
